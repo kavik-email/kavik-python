@@ -105,3 +105,19 @@ class WebhookSignatureError(Exception):
 
     def __init__(self, message: str = "Invalid webhook signature") -> None:
         super().__init__(message)
+
+
+class LiveKeyRequiredError(KavikError):
+    """A test key was used on a real address or a real domain (403 LIVE_KEY_REQUIRED).
+
+    It is never retried: a test key only answers the sandbox test addresses
+    at example.com, such as ``safe@example.com``. Use a live key for real
+    addresses. See https://kavik.email/docs/sandbox/.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        rate_limit: Optional[RateLimitInfo] = None,
+    ) -> None:
+        super().__init__(message, code="LIVE_KEY_REQUIRED", status=403, rate_limit=rate_limit)

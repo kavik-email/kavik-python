@@ -31,9 +31,12 @@ print(result.rate_limit.remaining)  # 199
 - Single email verification
 - Batch verification (up to 100 emails)
 - Async bulk file upload (CSV/XLSX) with polling
+- Bulk job controls: summary, pause, resume, cancel, and re-run unknowns
+- Test keys and `account()` for the sandbox
 - Domain deliverability reports (SPF/DKIM/DMARC/blacklists)
+- Domain authentication audit: SPF, DMARC, and DKIM records with findings and fixes
 - Webhook signature verification (HMAC-SHA256)
-- Auto-retry with exponential backoff on 429/5xx (a used-up daily or monthly allowance is not retried)
+- Auto-retry with exponential backoff on 429/5xx (a used-up daily or monthly allowance, or a re-run asked for too early, is not retried)
 - Rate limit info on every response
 - Full type annotations (PEP 561)
 
@@ -133,6 +136,27 @@ print(result.data.authentication.dmarc.policy)    # "reject"
 print(result.data.blacklist.listed)               # False
 ```
 
+### Domain Authentication Audit
+
+Reads a domain's SPF, DMARC, and DKIM records the way receiving mail servers do and lists what is wrong with each, with a fix for every finding. DNS cannot list a domain's DKIM selectors, so the common ones are checked and you can name up to 5 more.
+
+```python
+report = kavik.get_domain_audit(
+    "example.com",
+    dkim_selectors=["selector1"],     # optional
+    checks=["spf", "dmarc", "dkim"],  # optional; all three by default
+).data
+
+print(report.status)                     # "warn" ("pass", "warn", "fail", or "incomplete")
+print(report.spf.lookups.count)          # 7 (of the 10 DNS lookups SPF allows)
+print(report.dmarc.effective.applied)    # "quarantine"
+print(report.dkim.keys[0].bits)          # 2048
+for finding in report.findings:
+    print(finding.severity, finding.title, finding.fix)
+```
+
+It counts as one verification, and it is free when every requested check could not finish. With a test key, `example.com` returns a fixed sample report.
+
 ### Bulk Job Management
 
 ```python
@@ -141,7 +165,23 @@ jobs = kavik.list_bulk_jobs()
 
 # Get specific job status
 job = kavik.get_bulk_job("job-id-123")
+
+# Verdict counts (on the Free plan without credits, also up to 10 sample rows)
+summary = kavik.get_bulk_job_summary("job-id-123").data
+print(summary.safe, summary.invalid, summary.unknown)
+
+# Pause, resume, or cancel a job
+kavik.pause_bulk_job("job-id-123")
+kavik.resume_bulk_job("job-id-123")
+kavik.cancel_bulk_job("job-id-123")
+
+# Check the unknowns of a finished job again, as a new job
+# (30 minutes after it finishes; see job.rerun_available_at)
+rerun = kavik.rerun_bulk_job_unknowns("job-id-123").data
+kavik.wait_for_bulk_job(rerun.id)
 ```
+
+`wait_for_bulk_job` returns when the job completes, fails, or is cancelled, and keeps waiting while a job is paused. A re-run asked for too early raises a `KavikError` with code `RERUN_COOLDOWN`; `err.rate_limit.retry_after` gives the seconds to wait.
 
 ## Webhook Verification
 
@@ -194,6 +234,32 @@ def handle_webhook():
         return "Invalid signature", 401
 ```
 
+## Testing
+
+Build against the API with a test key. Create one on the **API keys** page of the dashboard: it starts with `eva_test_`. On the Free plan, a test key checks real addresses from your 300 free checks, up to 50 a day, and the test addresses at `example.com` answer with simulated results for free. Nothing is charged for a simulated answer. With a plan or a credit pack you use live keys, and test keys work too and spend the same checks. A list that mixes test addresses with real ones is refused with `INVALID_INPUT`, so use separate requests for each.
+
+```python
+import os
+
+from kavikemail import Kavik
+
+kavik = Kavik(os.environ["KAVIK_TEST_KEY"])
+
+result = kavik.verify("safe@example.com")
+print(result.data.risk)      # "safe"
+print(result.data.livemode)  # False
+
+# Plan, usage and, for a test key, the sandbox limits
+account = kavik.account().data
+print(account.livemode, account.sandbox.max_bulk_rows)  # False 1000
+
+# A real address is checked for real, from your account's checks
+real = kavik.verify("jane@acmecorp.com")
+print(real.data.livemode)  # True
+```
+
+Every verification result, batch, bulk job, bulk result row, domain deliverability report and webhook payload carries `livemode`: `False` for a simulated test-address answer, `True` for a real check. An older server leaves it out, and then it is `True`. The full list of test addresses (`safe@example.com`, `catch_all@example.com`, `mailbox_not_found@example.com` and more) is at https://kavik.email/docs/sandbox/.
+
 ## Error Handling
 
 All API errors are raised as typed exceptions:
@@ -206,6 +272,7 @@ from kavikemail import (
     QuotaExceededError,
     AuthenticationError,
     NotFoundError,
+    LiveKeyRequiredError,
 )
 
 kavik = Kavik("eva_...")
@@ -219,6 +286,9 @@ except RateLimitError as e:
 except QuotaExceededError:
     # Monthly quota exhausted, no PAYG credits left
     print("Quota exceeded. Purchase credit packs to continue.")
+except LiveKeyRequiredError:
+    # No longer sent; older servers refuse real addresses on a test key
+    print("This server needs a live key for real addresses.")
 except AuthenticationError:
     # Invalid or missing API key
     print("Check your API key")
@@ -226,10 +296,10 @@ except NotFoundError:
     # Resource not found (e.g., invalid bulk job ID)
     print("Not found")
 except KavikError as e:
-    if e.code == "PAID_PLAN_REQUIRED":
-        # Free account without credits: API access needs a plan or a credit
-        # pack. Its 300 free checks run in the dashboard.
-        print("Pick a plan or a credit pack to use the API.")
+    if e.code == "DAILY_LIMIT":
+        # Free account without credits: today's 50 free checks are used.
+        # They come back at 00:00 UTC; a plan or a credit pack removes the cap.
+        print("Daily limit reached. Try again after 00:00 UTC.")
     else:
         # Other API error
         print(e.message, e.code, e.status)

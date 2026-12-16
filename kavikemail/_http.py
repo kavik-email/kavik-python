@@ -13,6 +13,7 @@ from .errors import (
     AuthenticationError,
     DailyLimitError,
     KavikError,
+    LiveKeyRequiredError,
     NotFoundError,
     QuotaExceededError,
     RateLimitError,
@@ -53,9 +54,10 @@ def _is_retryable(status_code: int) -> bool:
     return status_code == 429 or status_code >= 500
 
 
-# 429 codes no retry can fix: the day's or the month's allowance is used up,
-# and Retry-After can be most of a day away.
-_NON_RETRYABLE_429_CODES = frozenset({"DAILY_LIMIT", "QUOTA_EXCEEDED"})
+# 429 codes no quick retry can fix: the day's or the month's allowance is used
+# up, or a job's re-run opens up to 30 minutes later. Retry-After can be that
+# far away.
+_NON_RETRYABLE_429_CODES = frozenset({"DAILY_LIMIT", "QUOTA_EXCEEDED", "RERUN_COOLDOWN"})
 
 
 def _to_typed_error(
@@ -77,6 +79,8 @@ def _to_typed_error(
             limit=_int_or_none(h.get("X-Daily-Limit")),
             remaining=_int_or_none(h.get("X-Daily-Remaining")),
         )
+    if code == "LIVE_KEY_REQUIRED":
+        return LiveKeyRequiredError(message, rate_limit)
     if code == "UNAUTHORIZED":
         return AuthenticationError(message)
     if code == "NOT_FOUND":

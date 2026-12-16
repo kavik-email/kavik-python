@@ -7,7 +7,7 @@ import time
 import httpx
 import pytest
 
-from kavikemail import DailyLimitError, QuotaExceededError, RateLimitError
+from kavikemail import DailyLimitError, KavikError, QuotaExceededError, RateLimitError
 from kavikemail._http import request
 
 BASE_URL = "https://example.test"
@@ -81,3 +81,22 @@ def test_rate_limited_then_success_returns_data():
     data, _, _ = _call(client)
     assert data["risk"] == "safe"
     assert len(seen) == 2
+
+
+def test_rerun_cooldown_is_not_retried_and_keeps_retry_after():
+    client, seen = _client([
+        httpx.Response(
+            429,
+            json={"error": "Re-run is available 30 minutes after the job finishes.", "code": "RERUN_COOLDOWN"},
+            headers={"Retry-After": "1500"},
+        ),
+    ])
+    with pytest.raises(KavikError) as exc:
+        request(
+            client, "eva_test", 3, 1.0,
+            method="POST", path="/api/v1/verify/async/j1/rerun-unknowns", base_url=BASE_URL,
+        )
+    assert len(seen) == 1, "a re-run cooldown must not be retried"
+    assert exc.value.code == "RERUN_COOLDOWN"
+    assert exc.value.status == 429
+    assert exc.value.rate_limit.retry_after == 1500

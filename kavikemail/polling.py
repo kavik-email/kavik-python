@@ -7,6 +7,9 @@ from typing import TYPE_CHECKING, Callable, Optional
 
 from .errors import KavikError
 
+# A job in one of these states never changes again. A paused job can resume.
+_FINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
+
 if TYPE_CHECKING:
     from .models import BulkJob, KavikResponse
 
@@ -18,7 +21,8 @@ def poll_bulk_job(
     timeout: float = 600.0,
     on_progress: Optional[Callable[[BulkJob], None]] = None,
 ) -> KavikResponse[BulkJob]:
-    """Poll a bulk job until it reaches a terminal state.
+    """Poll a bulk job until it completes, fails, or is cancelled. A paused
+    job is waited on until it resumes.
 
     Args:
         getter: Function that fetches a bulk job by ID.
@@ -28,7 +32,7 @@ def poll_bulk_job(
         on_progress: Called after each poll with the current job state.
 
     Returns:
-        The final job state (completed or failed).
+        The final job state (completed, failed, or cancelled).
 
     Raises:
         KavikError: If the job does not complete within the timeout.
@@ -41,7 +45,7 @@ def poll_bulk_job(
         if on_progress is not None:
             on_progress(result.data)
 
-        if result.data.status in ("completed", "failed"):
+        if result.data.status in _FINAL_STATUSES:
             return result
 
         time.sleep(interval)

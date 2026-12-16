@@ -10,15 +10,22 @@ import httpx
 from . import _http
 from .errors import KavikError
 from .models import (
+    Account,
     BatchResult,
     BulkJob,
+    BulkJobControlResult,
     BulkJobResult,
+    BulkJobSummary,
+    DomainAuditReport,
     DomainDeliverability,
     KavikResponse,
     RateLimitInfo,
     VerificationResult,
+    parse_account,
     parse_bulk_job,
     parse_bulk_job_result,
+    parse_bulk_job_summary,
+    parse_domain_audit,
     parse_verification_result,
     _parse_deliverability,
 )
@@ -127,7 +134,12 @@ class Kavik:
         raw = self._request(method="POST", path="/api/v1/verify/batch", json_body={"emails": emails})
         results = [parse_verification_result(r) for r in raw.data.get("results", [])]
         return KavikResponse(
-            data=BatchResult(total=raw.data.get("total", len(results)), results=results),
+            data=BatchResult(
+                total=raw.data.get("total", len(results)),
+                results=results,
+                livemode=raw.data.get("livemode", True),
+                checking=list(raw.data.get("checking") or []),
+            ),
             rate_limit=raw.rate_limit,
             http_response=raw.http_response,
         )
@@ -215,6 +227,65 @@ class Kavik:
             http_response=raw.http_response,
         )
 
+    def get_bulk_job_summary(self, job_id: str) -> KavikResponse[BulkJobSummary]:
+        """Get a bulk job's verdict counts.
+
+        While the account is on the Free plan without credits, ``results_locked``
+        is true and ``sample`` holds up to 10 result rows; any plan or credit
+        pack unlocks the full results.
+        """
+        raw = self._request(method="GET", path=f"/api/v1/verify/async/{quote(job_id, safe='')}/summary")
+        return KavikResponse(
+            data=parse_bulk_job_summary(raw.data),
+            rate_limit=raw.rate_limit,
+            http_response=raw.http_response,
+        )
+
+    def pause_bulk_job(self, job_id: str) -> KavikResponse[BulkJobControlResult]:
+        """Pause a bulk job. Continue it with ``resume_bulk_job``."""
+        return self._control_bulk_job(job_id, "pause")
+
+    def resume_bulk_job(self, job_id: str) -> KavikResponse[BulkJobControlResult]:
+        """Resume a paused bulk job."""
+        return self._control_bulk_job(job_id, "resume")
+
+    def cancel_bulk_job(self, job_id: str) -> KavikResponse[BulkJobControlResult]:
+        """Cancel a bulk job."""
+        return self._control_bulk_job(job_id, "cancel")
+
+    def _control_bulk_job(self, job_id: str, action: str) -> KavikResponse[BulkJobControlResult]:
+        raw = self._request(method="POST", path=f"/api/v1/verify/async/{quote(job_id, safe='')}/{action}")
+        data = raw.data or {}
+        return KavikResponse(
+            data=BulkJobControlResult(
+                message=data.get("message", ""),
+                livemode=data.get("livemode", True),
+            ),
+            rate_limit=raw.rate_limit,
+            http_response=raw.http_response,
+        )
+
+    def rerun_bulk_job_unknowns(self, job_id: str) -> KavikResponse[BulkJob]:
+        """Check again the addresses of a finished job that came back unknown,
+        as a new job.
+
+        Returns the new job: poll it with ``wait_for_bulk_job``. The original
+        job's results do not change. Available 30 minutes after the job
+        finishes and after each re-run of it (``rerun_available_at`` on the
+        job); an earlier call raises a ``KavikError`` with code
+        ``RERUN_COOLDOWN``, and ``rate_limit.retry_after`` gives the seconds to
+        wait. Unknown and catch-all results are never billed.
+        """
+        raw = self._request(
+            method="POST",
+            path=f"/api/v1/verify/async/{quote(job_id, safe='')}/rerun-unknowns",
+        )
+        return KavikResponse(
+            data=parse_bulk_job(raw.data),
+            rate_limit=raw.rate_limit,
+            http_response=raw.http_response,
+        )
+
     def wait_for_bulk_job(
         self,
         job_id: str,
@@ -223,7 +294,8 @@ class Kavik:
         timeout: float = 600.0,
         on_progress: Optional[Callable[[BulkJob], None]] = None,
     ) -> KavikResponse[BulkJob]:
-        """Poll a bulk job until it completes or fails.
+        """Poll a bulk job until it completes, fails, or is cancelled. A paused
+        job is waited on until it resumes.
 
         Args:
             job_id: The bulk job ID to poll.
@@ -250,6 +322,67 @@ class Kavik:
             raise KavikError("Failed to parse deliverability response", code="INTERNAL_ERROR", status=0)
         return KavikResponse(
             data=parsed,
+            rate_limit=raw.rate_limit,
+            http_response=raw.http_response,
+        )
+
+    # ── Domain authentication audit ─────────────────────────────
+
+    def get_domain_audit(
+        self,
+        domain: str,
+        *,
+        checks: Optional[List[str]] = None,
+        dkim_selectors: Optional[List[str]] = None,
+    ) -> KavikResponse[DomainAuditReport]:
+        """Check a domain's SPF, DMARC, and DKIM records the way receiving mail
+        servers read them, and list what is wrong with each.
+
+        Counts as one verification; free when every requested check could not
+        finish. With a test key, example.com returns a fixed sample report and
+        any other domain is checked for real.
+
+        Args:
+            domain: A bare domain, such as ``example.com``.
+            checks: The records to check (``"spf"``, ``"dmarc"``, ``"dkim"``).
+                Leave it out for all three.
+            dkim_selectors: Up to 5 DKIM selectors to look at besides the common
+                ones, such as ``selector1``. Used only when DKIM is checked.
+
+        Example::
+
+            report = kavik.get_domain_audit("example.com", dkim_selectors=["selector1"]).data
+            for finding in report.findings:
+                print(finding.severity, finding.title)
+        """
+        params: Dict[str, str] = {}
+        if checks:
+            params["checks"] = ",".join(checks)
+        if dkim_selectors:
+            params["dkim_selectors"] = ",".join(dkim_selectors)
+        raw = self._request(
+            method="GET",
+            path=f"/api/v1/domain/{quote(domain, safe='')}/audit",
+            params=params or None,
+        )
+        return KavikResponse(
+            data=parse_domain_audit(raw.data),
+            rate_limit=raw.rate_limit,
+            http_response=raw.http_response,
+        )
+
+    # ── Account ─────────────────────────────────────────────────
+
+    def account(self) -> KavikResponse[Account]:
+        """Get the plan, period, usage and checks left for the calling key.
+
+        Works with a live key and a test key (``data.livemode`` tells which).
+        The call is never charged. A test key also gets ``data.sandbox`` with
+        its limits.
+        """
+        raw = self._request(method="GET", path="/api/v1/account")
+        return KavikResponse(
+            data=parse_account(raw.data),
             rate_limit=raw.rate_limit,
             http_response=raw.http_response,
         )
